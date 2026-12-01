@@ -78,7 +78,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent)}
     <canvas id="view" hidden></canvas>
     <div class="placeholder" id="ph">
       <img id="phImg" alt="基準写真（ラベル位置）">
-      <p>「カメラ開始」を押して、製品パネル全体が映るようにタブレットを構えてください。<br>ラベルがある位置は<b style="color:#6aa8ff">青枠</b>、無い位置は<b style="color:#ff6b62">赤枠</b>で表示します。</p>
+      <p>「カメラ開始」を押して、製品パネル全体が映るようにタブレットを構えてください。<br>ラベルがある位置は<b style="color:#6aa8ff">青枠</b>、無い位置・違うラベルが貼られた位置は<b style="color:#ff6b62">赤枠</b>で表示します。</p>
     </div>
   </div>
   <div class="controls">
@@ -139,12 +139,19 @@ let cv = null, refImg = null, refRGBA = null;
 let refKp, refDes, orbF, matcher;
 const prof = {};          // roiId -> {keys:[cls], exp:{cls:frac}, photoFrac}
 const ema = {}, present = {};
+const misE = {}, wrong = {}, wrongAs = {};   // 貼り間違い判定
+// 取り違えが起こり得るラベルの組（同じ大きさ・形）
+const GROUPS = [["1234yf.jpg","134a.jpg","POE.jpg","PAG.jpg"], ["POESW.jpg","PAGSW.jpg"], ["POEオイル注意.jpg","PAGオイル１.jpg"]];
+const SHORT = {"1234yf.jpg":"1234yf","134a.jpg":"134a","POE.jpg":"POE","PAG.jpg":"PAG","POESW.jpg":"手動POEオイル","PAGSW.jpg":"手動PAGオイル",
+  "POEオイル注意.jpg":"POEオイル専用帯","PAGオイル１.jpg":"PAGオイル入りガス缶帯","オイル缶.jpg":"オイルガス缶","ガス缶.jpg":"ガス缶","点灯.jpg":"点灯・点滅","運転前に新館.jpg":"運転前に新缶"};
+const TPL = {};   // roiId -> {pw,ph,cands:[{photo,gray:Float32Array}], w:{photo:Float32Array}}
 let H = null, Hinv = null, lastOk = 0, inliers = 0;
 let video = null, stream = null, running = false, still = false, wakeLock = null;
 const proc = document.createElement("canvas"), pctx = proc.getContext("2d", {willReadFrequently:true});
 const view = $("view"), vctx = view.getContext("2d");
 let procData = null, fps = 0, lastT = 0;
 
+function resetJudge(){ for(const k in ema){ema[k]=undefined;present[k]=undefined;} for(const k in misE){misE[k]=undefined;wrong[k]=false;} }
 function toast(msg, ms=2600){ const t=$("toast"); t.textContent=msg; t.hidden=false; clearTimeout(toast._t); toast._t=setTimeout(()=>t.hidden=true, ms); }
 
 /* ---------- 色分類 ---------- */
@@ -187,6 +194,83 @@ function score(roi, frac){
   const p=prof[roi.id]; let num=0, den=0;
   for(const k of p.keys){ const e=p.exp[k]; num+=Math.min(frac[k], e); den+=e; }
   return den? num/den : 0;
+}
+
+// 白＋有彩色の比率分布どうしの重なり（0〜1）
+function colorDist(f){ const a=f.slice(2), s=a.reduce((x,y)=>x+y,0); return s>0.02? a.map(x=>x/s) : null; }
+function colorSim(f, pf){ const a=colorDist(f), b=colorDist(pf); if(!a||!b) return 0; let s=0; for(let i=0;i<a.length;i++) s+=Math.min(a[i],b[i]); return s; }
+// 候補ラベル c がこの位置に貼られていると仮定した時の有無スコア
+function scoreAs(roi, frac, photo){
+  const pf=DATA._photoFrac[photo], own=DATA._photoFrac[roi.photo], ins=(calib&&calib[roi.id])||roi._insitu;
+  const sumOwnP=[2,3,4,5,6,7].reduce((s,c)=>s+own[c],0), sumOwnI=[2,3,4,5,6,7].reduce((s,c)=>s+ins[c],0);
+  const ratio=sumOwnP>0? Math.min(1.5,sumOwnI/sumOwnP):0.5;
+  let num=0, den=0; for(const k of [2,3,4,5,6,7]){ if(pf[k]<0.05) continue; const e=Math.max(0.01,pf[k]*ratio); num+=Math.min(frac[k],e); den+=e; }
+  return den? num/den:0;
+}
+function lum(d,o){ return 0.299*d[o]+0.587*d[o+1]+0.114*d[o+2]; }
+function zNorm(a){ let m=0; for(const v of a) m+=v; m/=a.length; let s=0; for(const v of a) s+=(v-m)*(v-m); s=Math.sqrt(s/a.length)||1; return a.map(v=>(v-m)/s); }
+function wncc(a,b,w){
+  let sw=0,ma=0,mb=0; for(let i=0;i<a.length;i++){ sw+=w[i]; ma+=w[i]*a[i]; mb+=w[i]*b[i]; } if(sw<=0) return 0; ma/=sw; mb/=sw;
+  let c=0,va=0,vb=0; for(let i=0;i<a.length;i++){ const x=a[i]-ma, y=b[i]-mb; c+=w[i]*x*y; va+=w[i]*x*x; vb+=w[i]*y*y; }
+  return va>0&&vb>0? c/Math.sqrt(va*vb):0;
+}
+// 基準座標の枠を pw×ph の正面画像として切り出す（輝度）
+function patchGray(box, mapFn, data, w, h, pw, ph){
+  const [x1,y1,x2,y2]=box, out=new Float32Array(pw*ph);
+  for(let j=0;j<ph;j++) for(let i=0;i<pw;i++){
+    const p=mapFn(x1+(i+.5)*(x2-x1)/pw, y1+(j+.5)*(y2-y1)/ph);
+    let px=p[0]-.5, py=p[1]-.5; px=Math.max(0,Math.min(w-1.001,px)); py=Math.max(0,Math.min(h-1.001,py));
+    const x0=px|0, y0=py|0, fx=px-x0, fy=py-y0, o=(y0*w+x0)*4;
+    out[j*pw+i]=lum(data,o)*(1-fx)*(1-fy)+lum(data,o+4)*fx*(1-fy)+lum(data,o+w*4)*(1-fx)*fy+lum(data,o+w*4+4)*fx*fy;
+  }
+  return out;
+}
+async function buildTemplates(){
+  for(const r of DATA.rois){
+    const g=GROUPS.find(G=>G.includes(r.photo)); if(!g) continue;
+    const [x1,y1,x2,y2]=r.box, bw=x2-x1, bh=y2-y1;
+    const pw=Math.round(Math.min(240, Math.max(72, 16*bw/bh))), ph=Math.max(12, Math.round(pw*bh/bw));
+    const cands=[];
+    for(const photo of g){
+      const im=await loadImg(DATA.labels[photo]), c=document.createElement("canvas"); c.width=im.width; c.height=im.height;
+      const x=c.getContext("2d"); x.drawImage(im,0,0); const d=x.getImageData(0,0,c.width,c.height).data;
+      let a=c.width,b=c.height,e=0,f=0;   // 不透明部分の外接矩形でトリミング
+      for(let yy=0;yy<c.height;yy++) for(let xx=0;xx<c.width;xx++) if(d[(yy*c.width+xx)*4+3]>128){ if(xx<a)a=xx; if(yy<b)b=yy; if(xx>e)e=xx; if(yy>f)f=yy; }
+      const t=document.createElement("canvas"); t.width=pw; t.height=ph; const tx=t.getContext("2d");
+      tx.fillStyle="#222"; tx.fillRect(0,0,pw,ph); tx.drawImage(im,a,b,e-a+1,f-b+1,0,0,pw,ph);
+      const td=tx.getImageData(0,0,pw,ph).data, gray=new Float32Array(pw*ph);
+      for(let i=0;i<pw*ph;i++) gray[i]=lum(td,i*4);
+      cands.push({photo, gray:zNorm(gray)});
+    }
+    const own=cands.find(c=>c.photo===r.photo), wts={};
+    for(const c of cands){ if(c===own) continue;
+      // 正しいラベルと候補ラベルで見た目が違う部分ほど重く見る
+      const d=new Float32Array(pw*ph); for(let i=0;i<d.length;i++) d[i]=Math.abs(own.gray[i]-c.gray[i]);
+      const bl=new Float32Array(d.length);
+      for(let j=0;j<ph;j++) for(let i=0;i<pw;i++){ let s=0,n=0; for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){ const X=i+dx,Y=j+dy; if(X<0||Y<0||X>=pw||Y>=ph) continue; s+=d[Y*pw+X]; n++; } bl[j*pw+i]=s/n; }
+      for(let i=0;i<bl.length;i++) bl[i]=bl[i]*bl[i];   // 差の大きい所（POE/PAGの文字など）を強調
+      wts[c.photo]=bl;
+    }
+    TPL[r.id]={pw,ph,cands,own,wts};
+  }
+}
+// 貼り間違いの判定：違うラベルと判断した場合はそのファイル名を返す
+function judgeIdentity(r, frac, map, data, w, h){
+  const T=TPL[r.id]; if(!T) return null;
+  const pFrac=DATA._photoFrac, simOwn=colorSim(frac,pFrac[r.photo]);
+  let patch=null, best=null, bestEv=0; r._dbg={};
+  for(const c of T.cands){ if(c===T.own) continue;
+    const cd=colorSim(frac,pFrac[c.photo])-simOwn; let ev=0;
+    if(cd>0.30) ev=cd;                                  // 色で明らかに別ラベル
+    else if(Math.abs(cd)<0.20){                          // 色が同じ組は柄（文字）で比べる
+      if(!patch) patch=r._patch||zNorm(patchGray(r.box,map,data,w,h,T.pw,T.ph));
+      const wt=T.wts[c.photo], nd=wncc(patch,c.gray,wt)-wncc(patch,T.own.gray,wt);
+      r._dbg[c.photo]=+nd.toFixed(2); r._dbg.s=+(r._struct||0).toFixed(2);
+      if(nd>0.12) ev=nd;
+    }
+    if(ev>bestEv){ bestEv=ev; best=c.photo; }
+  }
+  return best;
 }
 
 /* ---------- ホモグラフィ ---------- */
@@ -255,10 +339,24 @@ function evaluate(){
     const {frac, cover}=sampleROI(r.box, map, procData.data, w, h);
     r._frac=frac;
     if(cover<0.6){ ema[r.id]=undefined; present[r.id]=undefined; continue; }   // 画面外
-    const sc=score(r, frac);
+    let sc=score(r, frac);
+    const g=TPL[r.id]; r._patch=null; r._struct=null;
+    if(g){
+      for(const c of g.cands) if(c!==g.own) sc=Math.max(sc, scoreAs(r,frac,c.photo));
+      // 柄（文字の形）の一致でも有無を見る：無地のパネル面とは一致しない
+      r._patch=zNorm(patchGray(r.box,map,procData.data,w,h,g.pw,g.ph));
+      const one=new Float32Array(g.pw*g.ph).fill(1);
+      let m=0; for(const c of g.cands) m=Math.max(m, wncc(r._patch,c.gray,one));
+      r._struct=m; sc=Math.max(sc, Math.min(1, Math.max(0,(m-0.2)/0.4)));
+    }
     ema[r.id] = ema[r.id]==null ? sc : ema[r.id]*0.45 + sc*0.55;
     const prev=present[r.id], e=ema[r.id];
     present[r.id] = prev==null ? e>=th : (prev ? e>=th-0.04 : e>=th+0.04);
+    const as = present[r.id] ? judgeIdentity(r, frac, map, procData.data, w, h) : null;
+    const v = as?1:0;
+    misE[r.id] = (misE[r.id]==null || still) ? v : misE[r.id]*0.5 + v*0.5;
+    if(as) wrongAs[r.id]=as;
+    wrong[r.id] = present[r.id] && (wrong[r.id] ? misE[r.id]>0.35 : misE[r.id]>0.65);
   }
 }
 
@@ -274,12 +372,12 @@ function drawOverlay(){
       if(settings.disabled[r.id] || present[r.id]==null) continue;
       const [x1,y1,x2,y2]=r.box, pad=3;
       const q=[[x1-pad,y1-pad],[x2+pad,y1-pad],[x2+pad,y2+pad],[x1-pad,y2+pad]].map(p=>{const t=applyH(Hinv,p[0],p[1]); return [t[0]*k,t[1]*k];});
-      const okk=present[r.id], col=okk?"#1f7bff":"#ff3b30";
+      const okk=present[r.id] && !wrong[r.id], col=okk?"#1f7bff":"#ff3b30";
       vctx.beginPath(); q.forEach((p,i)=>i?vctx.lineTo(p[0],p[1]):vctx.moveTo(p[0],p[1])); vctx.closePath();
       if(!okk){ vctx.fillStyle="rgba(255,59,48,.22)"; vctx.fill(); }
       vctx.lineWidth=lw*(okk?1:1.5); vctx.strokeStyle=col; vctx.stroke();
       if(settings.showScore || !okk){
-        const txt=(okk?"":"無し ")+(settings.showScore?Math.round(ema[r.id]*100)+"%":"");
+        const txt= wrong[r.id] ? "間違い: "+SHORT[wrongAs[r.id]] : (okk?"":"無し ")+(settings.showScore?Math.round(ema[r.id]*100)+"%":"");
         const tw=vctx.measureText(txt).width+10, thh=fpx+8;
         let tx=Math.min(...q.map(p=>p[0])), ty=Math.min(...q.map(p=>p[1]));
         tx=Math.max(0, Math.min(view.width-tw, tx)); if(ty-thh<0) ty=Math.max(...q.map(p=>p[1]))+thh;
@@ -296,8 +394,12 @@ function updateStatus(live){
   $("meta").textContent = still ? `写真判定 / 一致点 ${inliers}` : `${fps.toFixed(1)} fps / 一致点 ${inliers}`;
   if(!live){ st.className="status"; $("big").textContent= (running||still)?"製品を探しています":"待機中";
     $("detail").textContent=(running||still)?"パネル全体（上部の缶ホルダーから下の圧力計まで）が画面に入るように映してください。":"「カメラ開始」を押すと判定を始めます。"; refreshList(); return; }
-  const seen=act.filter(r=>present[r.id]!=null), ng=seen.filter(r=>!present[r.id]), out=act.length-seen.length;
-  if(ng.length){ st.className="status ng"; $("big").textContent=`NG ${ng.length}箇所`; $("detail").textContent="ラベル無し: "+ng.map(r=>r.name).join("、")+(out?`（画面外 ${out}箇所）`:""); }
+  const seen=act.filter(r=>present[r.id]!=null), miss=seen.filter(r=>!present[r.id]), wr=seen.filter(r=>present[r.id]&&wrong[r.id]), out=act.length-seen.length;
+  const ngN=miss.length+wr.length;
+  if(ngN){ st.className="status ng"; $("big").textContent=`NG ${ngN}箇所`;
+    const parts=[]; if(wr.length) parts.push("貼り間違い: "+wr.map(r=>`${r.name}に「${SHORT[wrongAs[r.id]]}」`).join("、"));
+    if(miss.length) parts.push("ラベル無し: "+miss.map(r=>r.name).join("、"));
+    $("detail").textContent=parts.join(" ／ ")+(out?`（画面外 ${out}箇所）`:""); }
   else if(out){ st.className="status"; $("big").textContent=`確認中`; $("detail").textContent=`映っている ${seen.length}箇所はOK。画面外の ${out}箇所が入るように映してください。`; }
   else { st.className="status ok"; $("big").textContent=`OK`; $("detail").textContent=`全 ${act.length}箇所のラベルを確認しました。`; }
   refreshList();
@@ -310,7 +412,7 @@ async function startCam(){
     stream=await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}}});
   }catch(e){ toast("カメラを起動できませんでした: "+(e.name==="NotAllowedError"?"カメラの使用が許可されていません":e.message),6000); return; }
   video=document.createElement("video"); video.playsInline=true; video.muted=true; video.srcObject=stream; await video.play();
-  still=false; running=true; Object.keys(ema).forEach(k=>{ema[k]=undefined;present[k]=undefined;}); H=Hinv=null;
+  still=false; running=true; resetJudge(); H=Hinv=null;
   $("ph").hidden=true; view.hidden=false; $("btnCam").textContent="カメラ停止"; $("btnCam").classList.add("stop"); $("btnCalib").disabled=false;
   try{ wakeLock=await navigator.wakeLock?.request("screen"); }catch(e){}
   requestAnimationFrame(render); procLoop();
@@ -345,7 +447,7 @@ async function judgePhoto(file){
   const img=await loadImg(URL.createObjectURL(file));
   still=true; sizeCanvases(img.naturalWidth, img.naturalHeight);
   pctx.drawImage(img,0,0,proc.width,proc.height);
-  Object.keys(ema).forEach(k=>{ema[k]=undefined;present[k]=undefined;}); H=Hinv=null;
+  resetJudge(); H=Hinv=null;
   const ok=detect();
   vctx.drawImage(img,0,0); $("ph").hidden=true; view.hidden=false;
   if(ok) drawOverlay(); else { updateStatus(false); toast("写真から製品を認識できませんでした。パネル全体が写った写真を選んでください。",5000); }
@@ -371,7 +473,7 @@ function doCalib(){
   for(const r of DATA.rois){ if(!r._frac) continue; c[r.id]=r._frac; }
   c._gain = 1;   // 登録時の映像を基準にする（以後の明るさ比は登録時との比）
   calib=c; store.set("calib", calib); buildProfiles();
-  Object.keys(ema).forEach(k=>{ema[k]=undefined;present[k]=undefined;});
+  resetJudge();
   toast("良品基準を登録しました。全ラベルが貼られた状態で登録したか確認してください。",4000);
 }
 
@@ -386,7 +488,7 @@ function buildSettings(){
     cb.onchange=()=>{ settings.disabled[r.id]=!cb.checked; save(); drawRefMap(); };
     const im=document.createElement("img"); im.src=DATA.labels[r.photo]; im.alt="";
     const nm=document.createElement("label"); nm.className="nm"; nm.htmlFor=cb.id; nm.textContent=r.name;
-    const sm=document.createElement("small"); sm.textContent="特徴色: "+prof[r.id].keys.map(k=>CLS[k]).join("・")+" / "+r.photo; nm.appendChild(sm);
+    const sm=document.createElement("small"); sm.textContent="特徴色: "+prof[r.id].keys.map(k=>CLS[k]).join("・")+(TPL[r.id]?" / 貼り間違い判定あり":"")+" / "+r.photo; nm.appendChild(sm);
     const pill=document.createElement("span"); pill.className="pill"; pill.id="pill_"+r.id; pill.textContent="—";
     row.append(cb,im,nm,pill); L.appendChild(row);
   }
@@ -396,7 +498,8 @@ function refreshList(){
   if(!$("drawer").classList.contains("open")) return;
   for(const r of DATA.rois){ const p=$("pill_"+r.id); if(!p) continue;
     const v=ema[r.id], s=present[r.id];
-    p.className="pill"+(s==null?"":s?" ok":" ng"); p.textContent= v==null?"—":(s?"有 ":"無 ")+Math.round(v*100)+"%"; }
+    const wr=s&&wrong[r.id];
+    p.className="pill"+(s==null?"":(s&&!wr)?" ok":" ng"); p.textContent= v==null?"—": wr? "違 "+SHORT[wrongAs[r.id]] : (s?"有 ":"無 ")+Math.round(v*100)+"%"; }
 }
 function drawRefMap(){
   const c=$("refMap"), x=c.getContext("2d"); c.width=refImg.width; c.height=refImg.height;
@@ -429,7 +532,7 @@ async function boot(){
   // 基準写真上の貼付位置での色割合
   gain=1; refMedV=panelMedV((x,y)=>[x,y],refRGBA.data,rc.width,rc.height)||1;
   for(const r of DATA.rois) r._insitu=sampleROI(r.box,(x,y)=>[x,y],refRGBA.data,rc.width,rc.height).frac;
-  buildProfiles(); buildSettings();
+  buildProfiles(); await buildTemplates(); buildSettings();
   try{ cv=await initCV(); }catch(e){ $("big").textContent="読み込み失敗"; $("detail").textContent="判定エンジン(OpenCV.js)を読み込めませんでした。ネット接続を確認するか、opencv.js をこのファイルと同じフォルダに置いてください。"; return; }
   // 基準写真の特徴点（周囲の床・隣の機械・上ぶたの説明書を除外）
   const src=cv.matFromImageData(refRGBA), gray=new cv.Mat(); cv.cvtColor(src,gray,cv.COLOR_RGBA2GRAY);
